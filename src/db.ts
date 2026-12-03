@@ -534,6 +534,17 @@ export interface FrameOverlay {
   created_at: string;
 }
 
+// An overlay whose file has one of these extensions is a video clip, not a
+// still: it plays (silently — the lecture audio is kept) from its start, and
+// holds its last frame if the window outlasts it. Same list as the export's
+// `VIDEO_OVERLAY_EXTENSIONS` in ffmpeg.rs.
+export const VIDEO_OVERLAY_EXTENSIONS = ["mp4", "mov", "m4v", "webm"];
+
+export function isVideoOverlayPath(path: string): boolean {
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  return path.includes(".") && VIDEO_OVERLAY_EXTENSIONS.includes(ext);
+}
+
 // Read-only listing of a lesson's frame overlays, in start-time order.
 export async function listFrameOverlays(lessonId: string): Promise<FrameOverlay[]> {
   return invoke<FrameOverlay[]>("list_frame_overlays", { lessonId });
@@ -642,6 +653,10 @@ export interface LessonCrop {
   shadow_opacity: number;
   /** Source pixels, down is positive (-200 to 200). */
   shadow_offset_y: number;
+  /** Rounded-corner radius of the cropped picture and its shadow, source
+   * pixels (0-500, 0 = square); capped at half the fitted picture's
+   * shorter side. */
+  corner_radius: number;
   updated_at: string;
 }
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import Breadcrumbs from "../components/Breadcrumbs";
 import LessonPreviewPlayer, { type LessonPreviewPlayerHandle } from "../components/LessonPreviewPlayer";
@@ -25,6 +26,7 @@ import {
   getLessonVoice,
   getProject,
   getVideo,
+  isVideoOverlayPath,
   listFrameOverlays,
   listLessonSegments,
   listLessons,
@@ -39,6 +41,7 @@ import {
   updateFrameOverlay,
   updateLesson,
   updateLessonSegment,
+  VIDEO_OVERLAY_EXTENSIONS,
   type FrameOverlay,
   type Lesson,
   type LessonSegment,
@@ -158,6 +161,34 @@ function diffProposedSegments(
       ),
   );
   return { proposedRows, removed };
+}
+
+/** A video overlay file's length in seconds, read from its metadata in the
+ * webview (rounded to 0.1s), or 3 when it can't be read. Local only. */
+function clipDuration(path: string): Promise<number> {
+  return new Promise((resolve) => {
+    const probe = document.createElement("video");
+    const done = (seconds: number) => {
+      probe.removeAttribute("src");
+      probe.load();
+      resolve(seconds);
+    };
+    probe.preload = "metadata";
+    probe.onloadedmetadata = () =>
+      done(Number.isFinite(probe.duration) && probe.duration > 0 ? Math.round(probe.duration * 10) / 10 || 0.1 : 3);
+    probe.onerror = () => done(3);
+    probe.src = convertFileSrc(path);
+  });
+}
+
+/** "Video" tag in front of a video overlay's file name. */
+function OverlayKindTag({ path }: { path: string }) {
+  if (!isVideoOverlayPath(path)) return null;
+  return (
+    <Badge variant="secondary" className="mr-1.5 px-1 py-0 text-[10px]">
+      Video
+    </Badge>
+  );
 }
 
 /** One just-picked, not-yet-saved image overlay in the multi-select "Insert
@@ -542,20 +573,31 @@ export default function LessonSegmentsView({
   // the coordinate space overlays are now stored in — then staggered 3s
   // apart so multiple images don't land on the exact same timestamp by
   // default; each row remains individually editable before submit.
-  const handlePickOverlayImage = useCallback(async () => {
+  //
+  // Videos (`kind === "video"`) go through the same batch: a clip's default
+  // duration is its own length (3s if it can't be read), and the next
+  // clip's default start follows on after it.
+  const handlePickOverlayImage = useCallback(async (kind: "image" | "video" = "image") => {
     setOverlaysError(null);
     try {
       const picked = await open({
         multiple: true,
-        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }],
+        filters:
+          kind === "video"
+            ? [{ name: "Videos", extensions: VIDEO_OVERLAY_EXTENSIONS }]
+            : [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }],
       });
       if (!picked || picked.length === 0) return;
       setEditingOverlay(null);
+      const durations = await Promise.all(
+        picked.map((path) => (kind === "video" ? clipDuration(path) : Promise.resolve(3))),
+      );
+      let nextStart = finalVirtualTime;
       const drafts: PendingOverlayDraft[] = picked.map((path, index) => ({
         id: crypto.randomUUID(),
         imagePath: path,
-        startDraft: formatTimestampMs(finalVirtualTime + index * 3),
-        durationDraft: "3",
+        startDraft: formatTimestampMs((nextStart += index === 0 ? 0 : durations[index - 1])),
+        durationDraft: String(durations[index]),
         scalePercentDraft: "100",
         xPercentDraft: "50",
         yPercentDraft: "50",
@@ -1964,7 +2006,7 @@ export default function LessonSegmentsView({
                  toward the center). */}
               <div className="pt-2">
                 <p className="mb-2 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                  Image overlays
+                  Overlays
                 </p>
 
                 <div className="flex flex-wrap items-end gap-3">
@@ -1973,9 +2015,19 @@ export default function LessonSegmentsView({
                     size="sm"
                     variant="outline"
                     disabled={overlayFormBusy}
-                    onClick={() => void handlePickOverlayImage()}
+                    onClick={() => void handlePickOverlayImage("image")}
                   >
                     Insert image{pendingOverlays.length > 0 ? "s" : ""}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={overlayFormBusy}
+                    title="Plays silently over the lesson; the lesson's own audio keeps playing"
+                    onClick={() => void handlePickOverlayImage("video")}
+                  >
+                    Insert video
                   </Button>
                 </div>
 
@@ -1983,7 +2035,10 @@ export default function LessonSegmentsView({
                   <div className="mt-3 flex flex-col gap-2 rounded-md border border-border p-2">
                     {pendingOverlays.map((draft) => (
                       <div key={draft.id} className="flex flex-wrap items-end gap-3">
-                        <span className="min-w-0 flex-1 truncate text-xs">{basename(draft.imagePath)}</span>
+                        <span className="min-w-0 flex-1 truncate text-xs">
+                          <OverlayKindTag path={draft.imagePath} />
+                          {basename(draft.imagePath)}
+                        </span>
                         <label className="flex flex-col gap-0.5 text-xs">
                           Start
                           <div className="relative">
@@ -2139,7 +2194,10 @@ export default function LessonSegmentsView({
                     editingOverlay?.id === overlay.id ? (
                       <li key={overlay.id} className="border-b border-border py-1.5 px-2 last:border-b-0">
                         <div className="flex flex-wrap items-end gap-3">
-                          <span className="min-w-0 flex-1 truncate text-xs">{basename(overlay.image_path)}</span>
+                          <span className="min-w-0 flex-1 truncate text-xs">
+                            <OverlayKindTag path={overlay.image_path} />
+                            {basename(overlay.image_path)}
+                          </span>
                           <label className="flex flex-col gap-0.5 text-xs">
                             Start
                             <div className="relative">
@@ -2267,7 +2325,10 @@ export default function LessonSegmentsView({
                         key={overlay.id}
                         className="flex items-center justify-between gap-2 border-b border-border py-1.5 px-2 text-sm last:border-b-0"
                       >
-                        <span className="truncate">{basename(overlay.image_path)}</span>
+                        <span className="truncate">
+                          <OverlayKindTag path={overlay.image_path} />
+                          {basename(overlay.image_path)}
+                        </span>
                         <span className="tabular-nums text-muted-foreground">
                           {formatTimestamp(overlay.start)}–{formatTimestamp(overlay.end)} · {overlay.scale_percent}% ·{" "}
                           {overlay.x_percent}/{overlay.y_percent}
@@ -2296,7 +2357,7 @@ export default function LessonSegmentsView({
                     ),
                   )}
                   {overlays.length === 0 && !overlaysLoading && (
-                    <li className="text-sm text-muted-foreground">No image overlays yet.</li>
+                    <li className="text-sm text-muted-foreground">No overlays yet.</li>
                   )}
                 </ul>
 

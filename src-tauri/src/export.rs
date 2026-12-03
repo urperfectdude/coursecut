@@ -691,6 +691,10 @@ fn overlays_for_segment(
         if local_end <= local_start {
             continue;
         }
+        // A video clip picks up where the lesson's timeline has got to in
+        // it: a later segment of an overlay spanning a join starts partway in.
+        let media_offset = crate::ffmpeg::is_video_overlay_path(&image_path)
+            .then(|| (segment_offset + local_start - row_start).max(0.0));
         overlays.push(crate::ffmpeg::SegmentOverlay {
             image_path,
             start: local_start,
@@ -698,6 +702,7 @@ fn overlays_for_segment(
             scale_percent,
             x_percent,
             y_percent,
+            media_offset,
         });
     }
     Ok(overlays)
@@ -778,6 +783,7 @@ fn crop_for_lesson(conn: &Connection, lesson_id: &str) -> Result<Option<crate::f
             opacity: row.shadow_opacity,
             offset_y: row.shadow_offset_y,
         }),
+        corner_radius: row.corner_radius,
         sar: None,
     }))
 }
@@ -1780,6 +1786,23 @@ mod overlays_for_segment_tests {
         assert_eq!(in_b[0].end, 4.0);
     }
 
+    /// A video overlay spanning two segments starts at 0 in the first and
+    /// carries on in the second where the first left off; a still has none.
+    #[test]
+    fn video_overlay_spanning_two_segments_carries_its_clip_offset() {
+        let conn = seeded_conn();
+        insert_overlay(&conn, "o1", "/tmp/clip.mp4", 8.0, 14.0);
+        insert_overlay(&conn, "o2", "/tmp/img.png", 8.0, 14.0);
+
+        let in_a = overlays_for_segment(&conn, "l1", 0.0, 10.0).unwrap();
+        assert_eq!(in_a[0].media_offset, Some(0.0));
+        assert_eq!(in_a[1].media_offset, None);
+
+        let in_b = overlays_for_segment(&conn, "l1", SEGMENT_OFFSET, SEGMENT_LENGTH).unwrap();
+        assert_eq!(in_b[0].start, 0.0);
+        assert_eq!(in_b[0].media_offset, Some(2.0));
+    }
+
     #[test]
     fn overlay_outside_the_segment_is_excluded() {
         let conn = seeded_conn();
@@ -1919,6 +1942,7 @@ mod regions_for_segment_tests {
             shadow_blur: 12,
             shadow_opacity: 0.25,
             shadow_offset_y: -3,
+            corner_radius: 20,
         };
         crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
         assert_eq!(crop_for_lesson(&conn, "l1").unwrap(), None);
@@ -1927,6 +1951,7 @@ mod regions_for_segment_tests {
         let crop = crop_for_lesson(&conn, "l1").unwrap().unwrap();
         assert_eq!((crop.x_percent, crop.w_percent, crop.padding_percent), (10.0, 40.0, 4.0));
         assert_eq!(crop.bg_color, "#123456");
+        assert_eq!(crop.corner_radius, 20);
         assert_eq!(crop.shadow, Some(crate::ffmpeg::CropShadow { blur: 12, opacity: 0.25, offset_y: -3 }));
         input.shadow_enabled = false;
         crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
@@ -1993,6 +2018,7 @@ mod regions_for_segment_tests {
                 shadow_blur: 24,
                 shadow_opacity: 0.5,
                 shadow_offset_y: 8,
+                corner_radius: std::env::var("CC_CROP_RADIUS").map_or(0, |value| value.parse().unwrap()),
             };
             crate::db::upsert_lesson_crop_for_test(&conn, "l1", &crop).unwrap();
         }

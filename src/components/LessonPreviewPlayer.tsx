@@ -1,7 +1,7 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Maximize, Minimize2, Pause, Play } from "lucide-react";
-import type { CropInput, LessonSegment, LessonSlide } from "../db";
+import { isVideoOverlayPath, type CropInput, type LessonSegment, type LessonSlide } from "../db";
 import { formatTimestamp } from "../lib/timestamp";
 import { useContainedVideoRect } from "../lib/useContainedVideoRect";
 import SegmentedScrubber from "./SegmentedScrubber";
@@ -16,6 +16,53 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+
+/** A video overlay's clip, kept `time` seconds in (its own clock) and
+ * playing while the lecture plays. Muted, like the export, which keeps the
+ * lecture audio. It only seeks on a jump or real drift, so normal playback
+ * isn't interrupted; past the clip's end it rests on its last frame. */
+function OverlayClip({
+  path,
+  time,
+  playing,
+  rate,
+  style,
+}: {
+  path: string;
+  time: number;
+  playing: boolean;
+  rate: number;
+  style: CSSProperties;
+}) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const clip = ref.current;
+    if (!clip) return;
+    clip.playbackRate = rate;
+    const ended = Number.isFinite(clip.duration) && time >= clip.duration;
+    if (!ended && Math.abs(clip.currentTime - time) > (playing ? 0.3 : 0.04)) clip.currentTime = time;
+    if (ended && clip.currentTime < clip.duration) clip.currentTime = clip.duration;
+    if (playing && !ended) {
+      if (clip.paused) void clip.play().catch(() => undefined);
+    } else if (!clip.paused) {
+      clip.pause();
+    }
+  }, [time, playing, rate]);
+  return (
+    <video
+      ref={ref}
+      src={convertFileSrc(path)}
+      muted
+      playsInline
+      preload="auto"
+      onLoadedMetadata={(event) => {
+        event.currentTarget.currentTime = Math.min(time, event.currentTarget.duration || time);
+      }}
+      className="pointer-events-none absolute object-contain"
+      style={style}
+    />
+  );
+}
 
 interface LessonPreviewPlayerProps {
   videoFilePath: string;
@@ -267,7 +314,13 @@ const LessonPreviewPlayer = forwardRef<LessonPreviewPlayerHandle, LessonPreviewP
   // The composed crop's on-screen geometry, while it applies (see `crop`).
   const cropView =
     crop?.enabled && !cropEdit && !drawRect && contentRect && videoWidth > 0 && videoHeight > 0
-      ? cropScreenGeometry(contentRect, resolveCropLayout(crop, videoWidth, videoHeight), videoWidth, videoHeight)
+      ? cropScreenGeometry(
+          contentRect,
+          resolveCropLayout(crop, videoWidth, videoHeight),
+          videoWidth,
+          videoHeight,
+          crop.corner_radius,
+        )
       : null;
 
   // Overlay-mode slides' windows on the virtual timeline, clamped to the
@@ -542,6 +595,7 @@ const LessonPreviewPlayer = forwardRef<LessonPreviewPlayerHandle, LessonPreviewP
                   top: cropView.box.top - contentRect.top,
                   width: cropView.box.width,
                   height: cropView.box.height,
+                  borderRadius: cropView.radius,
                   boxShadow: `0 ${crop.shadow_offset_y * cropView.pixelScale}px ${
                     crop.shadow_blur * cropView.pixelScale
                   }px rgba(0, 0, 0, ${crop.shadow_opacity})`,
@@ -582,7 +636,10 @@ const LessonPreviewPlayer = forwardRef<LessonPreviewPlayerHandle, LessonPreviewP
         {/* Shapes are in source-frame percent, so with a crop they move with
            the cropped picture, clipped to it. */}
         {cropView ? (
-          <div className="pointer-events-none absolute overflow-hidden" style={cropView.box}>
+          <div
+            className="pointer-events-none absolute overflow-hidden"
+            style={{ ...cropView.box, borderRadius: cropView.radius }}
+          >
             <ShapeLayers rect={cropView.sourceRect} regions={currentRegions} pixelScale={cropView.contentScale} />
           </div>
         ) : (
@@ -599,18 +656,28 @@ const LessonPreviewPlayer = forwardRef<LessonPreviewPlayerHandle, LessonPreviewP
           activeOverlays.map((overlay) => {
             const width = contentRect.width * (overlay.scale_percent / 100);
             const height = contentRect.height * (overlay.scale_percent / 100);
-            return (
+            const style = {
+              left: contentRect.left + (contentRect.width - width) * (overlay.x_percent / 100),
+              top: contentRect.top + (contentRect.height - height) * (overlay.y_percent / 100),
+              width,
+              height,
+            };
+            return isVideoOverlayPath(overlay.image_path) ? (
+              <OverlayClip
+                key={overlay.id}
+                path={overlay.image_path}
+                time={virtualCurrentTime - overlay.start}
+                playing={!isPaused}
+                rate={playbackRate}
+                style={style}
+              />
+            ) : (
               <img
                 key={overlay.id}
                 src={convertFileSrc(overlay.image_path)}
                 alt=""
                 className="pointer-events-none absolute object-contain"
-                style={{
-                  left: contentRect.left + (contentRect.width - width) * (overlay.x_percent / 100),
-                  top: contentRect.top + (contentRect.height - height) * (overlay.y_percent / 100),
-                  width,
-                  height,
-                }}
+                style={style}
               />
             );
           })}

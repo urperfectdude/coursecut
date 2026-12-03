@@ -67,12 +67,21 @@ export function resolveCropLayout(crop: CropGeometry, mainW: number, mainH: numb
  *   element's own coordinates, then translate + scale from its top-left).
  * * `sourceRect`: the whole source frame in `box`'s coordinates, for layers
  *   placed in source-frame percent (shapes) inside a clipping `box`.
+ * * `radius`: the rounded-corner radius on screen (0 = square).
  * * `pixelScale`: screen pixels per source pixel of the composed frame
  *   (shadow sizes); `contentScale`: the same for the cropped content. */
-export function cropScreenGeometry(rect: ContainedRect, layout: CropLayout, mainW: number, mainH: number) {
+export function cropScreenGeometry(
+  rect: ContainedRect,
+  layout: CropLayout,
+  mainW: number,
+  mainH: number,
+  cornerRadius = 0,
+) {
   const s = rect.width / mainW;
   const kx = layout.fitW / layout.cropW;
   const ky = layout.fitH / layout.cropH;
+  // Same clamp as the export: at most half the fit's shorter side.
+  const radius = Math.min(Math.max(0, cornerRadius), Math.floor(Math.min(layout.fitW, layout.fitH) / 2)) * s;
   const box = {
     left: rect.left + layout.x * s,
     top: rect.top + layout.y * s,
@@ -83,7 +92,7 @@ export function cropScreenGeometry(rect: ContainedRect, layout: CropLayout, main
   const cropTop = rect.top + layout.cropY * s;
   const clipPath = `inset(${cropTop}px ${rect.left + (mainW - layout.cropX - layout.cropW) * s}px ${
     rect.top + (mainH - layout.cropY - layout.cropH) * s
-  }px ${cropLeft}px)`;
+  }px ${cropLeft}px${radius > 0 ? ` round ${radius / kx}px / ${radius / ky}px` : ""})`;
   const transform = `translate(${box.left - kx * cropLeft}px, ${box.top - ky * cropTop}px) scale(${kx}, ${ky})`;
   const sourceRect: ContainedRect = {
     left: -layout.cropX * s * kx,
@@ -91,7 +100,7 @@ export function cropScreenGeometry(rect: ContainedRect, layout: CropLayout, main
     width: rect.width * kx,
     height: rect.height * ky,
   };
-  return { box, clipPath, transform, sourceRect, pixelScale: s, contentScale: s * kx };
+  return { box, clipPath, transform, sourceRect, radius, pixelScale: s, contentScale: s * kx };
 }
 
 type DragMode = "move" | "draw" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
