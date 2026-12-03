@@ -324,6 +324,15 @@ pub fn content_hash(video_path: &str) -> Result<String, String> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Audio filter for every Opus encode we send to Whisper: rebuilds the
+/// timestamps as a clean, monotonic run from 0, padding/trimming the odd
+/// sample where the source's own jump. Some phone recordings (seen with a
+/// WhatsApp export) have audio packets whose timestamps step backwards; the
+/// Opus encoder then writes an Ogg file with non-monotonic timestamps, which
+/// a straight decode tolerates but which stalled that video's Whisper
+/// uploads in repeated errors. A no-op for well-formed audio.
+const CLEAN_AUDIO_TIMESTAMPS: &str = "aresample=async=1:first_pts=0";
+
 /// Extracts mono 16kHz audio from `video_path` into `output_path`, Opus-encoded
 /// in an Ogg container — a format Whisper accepts (PRD §7.3/§9). Reads the
 /// source video and writes only the new audio file; the source is never
@@ -350,6 +359,8 @@ pub async fn extract_audio(
             "-i",
             video_path,
             "-vn",
+            "-af",
+            CLEAN_AUDIO_TIMESTAMPS,
             "-ac",
             "1",
             "-ar",
@@ -538,6 +549,8 @@ pub async fn cut_audio_range(
             &start_secs.to_string(),
             "-t",
             &duration_secs.to_string(),
+            "-af",
+            CLEAN_AUDIO_TIMESTAMPS,
             "-ac",
             "1",
             "-ar",
@@ -786,6 +799,12 @@ pub async fn split_audio_by_time(
 /// frame: 0 = its left/top edge at the frame's left/top edge, 100 = its
 /// right/bottom edge at the frame's right/bottom edge, 50 = centered on
 /// that axis — same 0-100 slider convention on both axes.
+///
+/// `media_offset` is `Some` for a video overlay (see `is_video_overlay_path`):
+/// how many seconds into the clip this cut's `start` falls, so an overlay
+/// that spans a segment join carries on where it left off. The clip plays
+/// silently (the lecture audio is kept) and, if the window outlasts it, its
+/// last frame holds until `end`, like the preview's ended `<video>`.
 #[derive(Debug, Clone)]
 pub struct SegmentOverlay {
     pub image_path: String,
@@ -794,6 +813,22 @@ pub struct SegmentOverlay {
     pub scale_percent: f64,
     pub x_percent: f64,
     pub y_percent: f64,
+    pub media_offset: Option<f64>,
+}
+
+/// Extensions a `frame_overlays.image_path` can have to be played as a
+/// video clip rather than shown as a still. Same list as the frontend's
+/// `VIDEO_OVERLAY_EXTENSIONS` (src/db.ts), whose picker is the only way a
+/// path gets in.
+pub const VIDEO_OVERLAY_EXTENSIONS: [&str; 4] = ["mp4", "mov", "m4v", "webm"];
+
+/// Whether an overlay's file is a video clip (by extension, see
+/// `VIDEO_OVERLAY_EXTENSIONS`).
+pub fn is_video_overlay_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| VIDEO_OVERLAY_EXTENSIONS.iter().any(|video| video.eq_ignore_ascii_case(ext)))
 }
 
 /// One `SegmentOverlay` with its `scale_percent`/`x_percent`/`y_percent`
@@ -815,6 +850,8 @@ struct ResolvedOverlay {
     y: i64,
     start: f64,
     end: f64,
+    /// A video clip: its frames are shifted to begin at `start`.
+    is_video: bool,
 }
 
 /// Resolves one `SegmentOverlay`'s percentage-based size/position against
@@ -852,6 +889,7 @@ fn resolve_segment_overlay(
         y,
         start: overlay.start,
         end: overlay.end,
+        is_video: overlay.media_offset.is_some(),
     }
 }
 
@@ -942,18 +980,21 @@ fn shape_mask_expr(shape: RegionShape, width: i64, height: i64) -> Option<String
                 "255*lte(pow((X+0.5-{rx})/{rx},2)+pow((Y+0.5-{ry})/{ry},2),1)"
             ))
         }
-        RegionShape::Rounded => {
-            let r = rounded_corner_radius(width, height);
-            // Distance past the inner (corner-centre) box on each axis; a
-            // pixel is inside when that point is within `r` of the corner.
-            Some(format!(
-                "255*lte(pow(max(max({r}-X-0.5,X+0.5-{}),0),2)+pow(max(max({r}-Y-0.5,Y+0.5-{}),0),2),{})",
-                width - r,
-                height - r,
-                r * r
-            ))
-        }
+        RegionShape::Rounded => Some(rounded_rect_mask_expr(width, height, rounded_corner_radius(width, height))),
     }
+}
+
+/// `geq` expression for a `width`x`height` rounded rect with corner radius
+/// `r`: 255 inside, 0 outside, sampled at pixel centres. Distance past the
+/// inner (corner-centre) box on each axis; a pixel is inside when that
+/// point is within `r` of the corner.
+fn rounded_rect_mask_expr(width: i64, height: i64, r: i64) -> String {
+    format!(
+        "255*lte(pow(max(max({r}-X-0.5,X+0.5-{}),0),2)+pow(max(max({r}-Y-0.5,Y+0.5-{}),0),2),{})",
+        width - r,
+        height - r,
+        r * r
+    )
 }
 
 /// Resolves a region's percentages against the main frame into even pixel
@@ -999,6 +1040,9 @@ pub struct SegmentCrop {
     /// Percent of the frame's shorter side, kept clear on every edge.
     pub padding_percent: f64,
     pub shadow: Option<CropShadow>,
+    /// Rounded-corner radius of the fitted picture (and its shadow), in
+    /// output pixels; 0 = square.
+    pub corner_radius: i64,
     /// The source's sample aspect ratio (`StreamParams::sar`), filled in by
     /// `export_lesson`. The fitted picture is tagged with it (`0` when
     /// unset), like inserted slide pieces, so the export's SAR is the
@@ -1034,6 +1078,8 @@ struct ResolvedCrop {
     /// `RRGGBB`, no `#`.
     bg_hex: String,
     shadow: Option<ResolvedShadow>,
+    /// Corner radius, clamped to half the fit's shorter side; 0 = square.
+    radius: i64,
     /// `setsar` value: the source's `num/den`, or `0` when unset.
     sar: String,
 }
@@ -1107,6 +1153,7 @@ fn resolve_crop(crop: &SegmentCrop, main_w: u32, main_h: u32) -> ResolvedCrop {
         main_h,
         bg_hex: crop.bg_color.trim_start_matches('#').to_string(),
         shadow,
+        radius: crop.corner_radius.clamp(0, fit_w.min(fit_h) / 2),
         sar: crop.sar.clone().unwrap_or_else(|| "0".to_string()),
     }
 }
@@ -1142,7 +1189,12 @@ fn resolve_crop(crop: &SegmentCrop, main_w: u32, main_h: u32) -> ResolvedCrop {
 /// padded as the background, the shadow is overlaid on that, and the other
 /// copy goes on top. The shadow is a single generated frame (a black
 /// `opacity` rect inside a transparent `margin`, `gblur`red once, then
-/// `loop`ed like the shape masks). With no crop the string is unchanged.
+/// `loop`ed like the shape masks). With rounded corners the picture is also
+/// split: the background copy has the fitted area filled with the background
+/// colour (`drawbox`), the shadow rect takes the rounded mask as its alpha,
+/// and the top copy is `alphamerge`d with the same mask (a single looped
+/// `geq` frame, like the shapes) before the overlay. With no crop the string
+/// is unchanged.
 ///
 /// Image overlays: once every overlay's size/position has
 /// already been resolved to literal pixels (see `ResolvedOverlay`). Each overlay image is its own extra
@@ -1196,8 +1248,15 @@ fn build_filter_complex(
 
     for (index, overlay) in overlays.iter().enumerate() {
         let image_input = index + 1;
+        // A video clip's frames start at 0 (it's input-seeked to its offset);
+        // shift them to the window's start so the overlay plays from there.
+        let shift = if overlay.is_video {
+            format!(",setpts=PTS-STARTPTS+{}/TB", overlay.start)
+        } else {
+            String::new()
+        };
         parts.push(format!(
-            "[{image_input}:v]scale={}:{}[scaled{index}]",
+            "[{image_input}:v]scale={}:{}{shift}[scaled{index}]",
             overlay.width, overlay.height
         ));
     }
@@ -1265,24 +1324,53 @@ fn build_filter_complex(
             "pad={}:{}:{}:{}:color=0x{}",
             crop.main_w, crop.main_h, crop.x, crop.y, crop.bg_hex
         );
-        match &crop.shadow {
-            None => parts.push(format!("[{current}]{fitted},{pad}[{out}]")),
-            Some(shadow) => {
+        let rounded = crop.radius > 0;
+        let mask = rounded.then(|| rounded_rect_mask_expr(crop.fit_w, crop.fit_h, crop.radius));
+        if crop.shadow.is_none() && !rounded {
+            parts.push(format!("[{current}]{fitted},{pad}[{out}]"));
+        } else {
+            parts.push(format!("[{current}]{fitted},split[cpf][cpp]"));
+            // Under rounded corners the background, not the picture, shows.
+            let fill = if rounded {
+                format!(
+                    ",drawbox=x={}:y={}:w={}:h={}:color=0x{}:t=fill",
+                    crop.x, crop.y, crop.fit_w, crop.fit_h, crop.bg_hex
+                )
+            } else {
+                String::new()
+            };
+            parts.push(format!("[cpp]{pad}{fill}[cpb]"));
+            let mut base = "cpb";
+            if let Some(shadow) = &crop.shadow {
                 let m = shadow.margin;
                 let blur = if shadow.sigma > 0.0 { format!(",gblur=sigma={}", shadow.sigma) } else { String::new() };
-                parts.push(format!("[{current}]{fitted},split[cpf][cpp]"));
-                parts.push(format!("[cpp]{pad}[cpb]"));
+                let rect = match &mask {
+                    None => format!("color=c=black@{}:s={}x{}:d=1,format=yuva444p", shadow.opacity, crop.fit_w, crop.fit_h),
+                    Some(mask) => format!(
+                        "color=c=black:s={}x{}:d=1,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{}*{mask}'",
+                        crop.fit_w, crop.fit_h, shadow.opacity
+                    ),
+                };
                 parts.push(format!(
-                    "color=c=black@{}:s={}x{}:d=1,format=yuva444p,pad={}:{}:{m}:{m}:color=black@0{blur},loop=loop=-1:size=1[cps]",
-                    shadow.opacity,
-                    crop.fit_w,
-                    crop.fit_h,
+                    "{rect},pad={}:{}:{m}:{m}:color=black@0{blur},loop=loop=-1:size=1[cps]",
                     crop.fit_w + 2 * m,
                     crop.fit_h + 2 * m
                 ));
                 parts.push(format!("[cpb][cps]overlay={}:{}[cpbs]", shadow.x, shadow.y));
-                parts.push(format!("[cpbs][cpf]overlay={}:{}[{out}]", crop.x, crop.y));
+                base = "cpbs";
             }
+            let top = match &mask {
+                None => "cpf",
+                Some(mask) => {
+                    parts.push(format!(
+                        "color=c=black:s={}x{}:d=1,format=gray,geq=lum='{mask}',loop=loop=-1:size=1[cpk]",
+                        crop.fit_w, crop.fit_h
+                    ));
+                    parts.push("[cpf]format=yuva420p[cpfa];[cpfa][cpk]alphamerge[cpr]".to_string());
+                    "cpr"
+                }
+            };
+            parts.push(format!("[{base}][{top}]overlay={}:{}[{out}]", crop.x, crop.y));
         }
         current = out;
     }
@@ -1350,6 +1438,7 @@ pub(crate) fn fit_full_frame(main_w: u32, main_h: u32, image_w: u32, image_h: u3
         scale_percent: 100.0,
         x_percent: 50.0,
         y_percent: 50.0,
+        media_offset: None,
     };
     let fit = resolve_segment_overlay(&full, main_w, main_h, image_w, image_h);
     (fit.width, fit.height, fit.x, fit.y)
@@ -1589,13 +1678,17 @@ pub(crate) fn lesson_cut_args(
             })
             .collect();
         let resolved_crop = extras.crop.as_ref().map(|crop| resolve_crop(crop, main_w, main_h));
-        for image_path in overlays
+        // A video overlay is input-seeked to where this cut picks it up; a
+        // still image (and a slide) loops for as long as the cut runs.
+        for (image_path, media_offset) in overlays
             .iter()
-            .map(|overlay| &overlay.image_path)
-            .chain(extras.slides.iter().map(|slide| &slide.image_path))
+            .map(|overlay| (&overlay.image_path, overlay.media_offset))
+            .chain(extras.slides.iter().map(|slide| (&slide.image_path, None)))
         {
-            args.push("-loop".to_string());
-            args.push("1".to_string());
+            match media_offset {
+                Some(offset) => args.extend(["-ss".to_string(), offset.to_string()]),
+                None => args.extend(["-loop".to_string(), "1".to_string()]),
+            }
             args.push("-i".to_string());
             args.push(image_path.clone());
         }
@@ -2020,6 +2113,7 @@ mod resolve_segment_overlay_tests {
             scale_percent,
             x_percent,
             y_percent,
+            media_offset: None,
         }
     }
 
@@ -2088,7 +2182,7 @@ mod overlay_filter_tests {
     use super::*;
 
     fn resolved(width: i64, height: i64, x: i64, y: i64, start: f64, end: f64) -> ResolvedOverlay {
-        ResolvedOverlay { width, height, x, y, start, end }
+        ResolvedOverlay { width, height, x, y, start, end, is_video: false }
     }
 
     /// Exact string manually validated end-to-end against the system
@@ -2238,12 +2332,66 @@ mod region_filter_tests {
         );
     }
 
+    /// A video overlay's frames are shifted to its window's start, so the
+    /// clip begins playing there rather than at the cut's 0.
+    #[test]
+    fn video_overlay_is_shifted_to_its_window() {
+        let overlay = ResolvedOverlay { width: 200, height: 150, x: 10, y: 10, start: 2.0, end: 7.0, is_video: true };
+        let graph = build_filter_complex(&[], None, &[overlay], &[]);
+        assert_eq!(
+            graph,
+            "[1:v]scale=200:150,setpts=PTS-STARTPTS+2/TB[scaled0];\
+             [0:v][scaled0]overlay=x=10:y=10:enable='between(t,2,7)'[outv]"
+        );
+    }
+
+    /// A video overlay is input-seeked to its offset, not looped; a still
+    /// alongside it still loops. Verified against the bundled ffmpeg: the
+    /// clip shows from its offset at the window start, holds its last frame
+    /// if the window outlasts it, and the main video passes through outside.
+    #[test]
+    fn video_overlay_input_is_seeked_not_looped() {
+        let clip = SegmentOverlay {
+            image_path: "/clips/demo.MOV".into(),
+            start: 2.0,
+            end: 7.0,
+            scale_percent: 50.0,
+            x_percent: 0.0,
+            y_percent: 0.0,
+            media_offset: Some(1.5),
+        };
+        let still = SegmentOverlay { image_path: "/img/logo.png".into(), media_offset: None, ..clip.clone() };
+        let args = lesson_cut_args(
+            "/in.mp4",
+            1.0,
+            9.0,
+            "/out.mp4",
+            &[clip, still],
+            &[(320, 240), (100, 100)],
+            &[],
+            (640, 360),
+            &CutExtras::default(),
+            &[],
+        );
+        let inputs = &args[5..13];
+        assert_eq!(inputs, ["-ss", "1.5", "-i", "/clips/demo.MOV", "-loop", "1", "-i", "/img/logo.png"]);
+    }
+
+    #[test]
+    fn video_overlay_paths_are_recognised_by_extension() {
+        assert!(is_video_overlay_path("/a/clip.mp4"));
+        assert!(is_video_overlay_path("C:\\clips\\Demo.MOV"));
+        assert!(is_video_overlay_path("/a/b.webm"));
+        assert!(!is_video_overlay_path("/a/slide.png"));
+        assert!(!is_video_overlay_path("/a/mp4"));
+    }
+
     /// Shapes chain in the order given, then image overlays go on top.
     #[test]
     fn chain_order_is_shapes_then_overlays() {
         let solid = resolve_region(&region(RegionShape::Rect, RegionFill::Solid("#ffffff".into()), 0.0, 0.0, 10.0, 10.0, 10), 1000, 500);
         let blur = resolve_region(&region(RegionShape::Rect, RegionFill::Blur, 50.0, 50.0, 20.0, 20.0, 10), 1000, 500);
-        let overlay = ResolvedOverlay { width: 100, height: 100, x: 0, y: 0, start: 2.0, end: 3.0 };
+        let overlay = ResolvedOverlay { width: 100, height: 100, x: 0, y: 0, start: 2.0, end: 3.0, is_video: false };
         let graph = build_filter_complex(&[solid, blur], None, &[overlay], &[]);
         assert_eq!(
             graph,
@@ -2295,6 +2443,7 @@ mod crop_filter_tests {
             bg_color: "#0B1F3A".into(),
             padding_percent: 6.0,
             shadow,
+            corner_radius: 0,
             sar: None,
         }
     }
@@ -2360,7 +2509,7 @@ mod crop_filter_tests {
             720,
         );
         let resolved = resolve_crop(&crop(10.0, 20.0, 40.0, 50.0, default_shadow()), 1280, 720);
-        let overlay = ResolvedOverlay { width: 100, height: 100, x: 0, y: 0, start: 2.0, end: 3.0 };
+        let overlay = ResolvedOverlay { width: 100, height: 100, x: 0, y: 0, start: 2.0, end: 3.0, is_video: false };
         let slide = ResolvedSlide { width: 1280, height: 720, x: 0, y: 0, main_w: 1280, main_h: 720, start: 0.0, end: 1.0 };
         let graph = build_filter_complex(&[shape], Some(&resolved), &[overlay], &[slide]);
         let at = |needle: &str| graph.find(needle).unwrap_or_else(|| panic!("{needle} not in {graph}"));
@@ -2368,6 +2517,39 @@ mod crop_filter_tests {
         assert!(at("[cpbs][cpf]overlay=188:42[cp0]") < at("[cp0][scaled0]overlay=x=0:y=0"));
         assert!(at("[cp0][scaled0]overlay=x=0:y=0:enable='between(t,2,3)'[ov0]") < at("[ov0][slide0]overlay=0:0"));
         assert!(graph.ends_with("[ov0][slide0]overlay=0:0:enable='gte(t,0)*lt(t,1)'[outv]"));
+    }
+
+    /// Rounded corners: the background copy has the fitted area filled with
+    /// the background, the top copy is alpha-masked to the rounded rect, and
+    /// a shadow takes the same mask (times its opacity) as its alpha.
+    #[test]
+    fn rounded_corners_mask_the_picture_and_its_shadow() {
+        let resolved = resolve_crop(&SegmentCrop { corner_radius: 40, ..crop(10.0, 20.0, 40.0, 50.0, None) }, 1280, 720);
+        let mask = rounded_rect_mask_expr(902, 634, 40);
+        assert_eq!(
+            build_filter_complex(&[], Some(&resolved), &[], &[]),
+            format!(
+                "[0:v]crop=512:360:128:144,scale=902:634,setsar=0,split[cpf][cpp];\
+                 [cpp]pad=1280:720:188:42:color=0x0B1F3A,drawbox=x=188:y=42:w=902:h=634:color=0x0B1F3A:t=fill[cpb];\
+                 color=c=black:s=902x634:d=1,format=gray,geq=lum='{mask}',loop=loop=-1:size=1[cpk];\
+                 [cpf]format=yuva420p[cpfa];[cpfa][cpk]alphamerge[cpr];\
+                 [cpb][cpr]overlay=188:42[outv]"
+            )
+        );
+        let shadowed = resolve_crop(
+            &SegmentCrop { corner_radius: 40, ..crop(10.0, 20.0, 40.0, 50.0, default_shadow()) },
+            1280,
+            720,
+        );
+        let graph = build_filter_complex(&[], Some(&shadowed), &[], &[]);
+        assert!(graph.contains(&format!(
+            "color=c=black:s=902x634:d=1,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='0.5*{mask}',pad=998:730:48:48"
+        )));
+        assert!(graph.contains("[cpb][cps]overlay=140:2[cpbs]"));
+        assert!(graph.ends_with("[cpbs][cpr]overlay=188:42[outv]"));
+        // Clamped to half the fit's shorter side.
+        let huge = resolve_crop(&SegmentCrop { corner_radius: 5000, ..crop(10.0, 20.0, 40.0, 50.0, None) }, 1280, 720);
+        assert_eq!(huge.radius, 317);
     }
 
     /// A tall crop of a 1920x1080 frame (192x1080): padding 65 px, so height
@@ -2525,6 +2707,7 @@ mod slide_tests {
             scale_percent: 10.0,
             x_percent: 100.0,
             y_percent: 0.0,
+            media_offset: None,
         };
         let extras = CutExtras { slides: vec![slide(0.0, 4.0)], ..CutExtras::default() };
         // A 4:3 image into a 1000x500 frame: 666x500 (even), centred.

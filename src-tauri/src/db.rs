@@ -213,6 +213,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|err| format!("could not update schema version: {err}"))?;
     }
 
+    if version < 18 {
+        conn.execute_batch(include_str!("../migrations/0018_lesson_crop_corner_radius.sql"))
+            .map_err(|err| format!("migration 0018_lesson_crop_corner_radius failed: {err}"))?;
+        conn.pragma_update(None, "user_version", 18)
+            .map_err(|err| format!("could not update schema version: {err}"))?;
+    }
+
     Ok(())
 }
 
@@ -1672,9 +1679,12 @@ const MIN_CROP_PERCENT: f64 = 5.0;
 const MAX_CROP_PADDING_PERCENT: f64 = 30.0;
 /// Largest shadow blur and |offset|, in source pixels.
 const MAX_CROP_SHADOW_PX: i64 = 200;
+/// Largest corner radius, in source pixels. The export also clamps it to
+/// half the fitted picture's shorter side.
+const MAX_CROP_CORNER_RADIUS_PX: i64 = 500;
 
 const CROP_COLUMNS: &str = "lesson_id, enabled, x_percent, y_percent, w_percent, h_percent, bg_color, \
-     padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y, updated_at";
+     padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y, corner_radius, updated_at";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LessonCropRow {
@@ -1691,6 +1701,8 @@ pub struct LessonCropRow {
     pub shadow_blur: i64,
     pub shadow_opacity: f64,
     pub shadow_offset_y: i64,
+    /// Rounded-corner radius of the cropped picture, source pixels; 0 = square.
+    pub corner_radius: i64,
     pub updated_at: String,
 }
 
@@ -1708,6 +1720,8 @@ pub struct CropInput {
     pub shadow_blur: i64,
     pub shadow_opacity: f64,
     pub shadow_offset_y: i64,
+    /// Rounded-corner radius of the cropped picture, source pixels; 0 = square.
+    pub corner_radius: i64,
 }
 
 fn row_to_lesson_crop(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonCropRow> {
@@ -1724,6 +1738,7 @@ fn row_to_lesson_crop(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonCropRow
         shadow_blur: row.get("shadow_blur")?,
         shadow_opacity: row.get("shadow_opacity")?,
         shadow_offset_y: row.get("shadow_offset_y")?,
+        corner_radius: row.get("corner_radius")?,
         updated_at: row.get("updated_at")?,
     })
 }
@@ -1764,6 +1779,12 @@ fn validate_crop(crop: &CropInput) -> Result<(), String> {
             crop.shadow_offset_y
         ));
     }
+    if !(0..=MAX_CROP_CORNER_RADIUS_PX).contains(&crop.corner_radius) {
+        return Err(format!(
+            "invalid corner radius {}: must be between 0 and {MAX_CROP_CORNER_RADIUS_PX}",
+            crop.corner_radius
+        ));
+    }
     Ok(())
 }
 
@@ -1792,14 +1813,15 @@ fn upsert_lesson_crop_conn(conn: &Connection, lesson_id: &str, crop: &CropInput)
     conn.execute(
         "INSERT INTO lesson_crop (lesson_id, enabled, x_percent, y_percent, w_percent, h_percent, bg_color,
                                   padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y,
-                                  updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                  corner_radius, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT (lesson_id) DO UPDATE SET
             enabled = excluded.enabled, x_percent = excluded.x_percent, y_percent = excluded.y_percent,
             w_percent = excluded.w_percent, h_percent = excluded.h_percent, bg_color = excluded.bg_color,
             padding_percent = excluded.padding_percent, shadow_enabled = excluded.shadow_enabled,
             shadow_blur = excluded.shadow_blur, shadow_opacity = excluded.shadow_opacity,
-            shadow_offset_y = excluded.shadow_offset_y, updated_at = excluded.updated_at",
+            shadow_offset_y = excluded.shadow_offset_y, corner_radius = excluded.corner_radius,
+            updated_at = excluded.updated_at",
         params![
             lesson_id,
             crop.enabled,
@@ -1813,6 +1835,7 @@ fn upsert_lesson_crop_conn(conn: &Connection, lesson_id: &str, crop: &CropInput)
             crop.shadow_blur,
             crop.shadow_opacity,
             crop.shadow_offset_y,
+            crop.corner_radius,
             now
         ],
     )
@@ -3334,6 +3357,7 @@ mod lesson_crop_tests {
             shadow_blur: 24,
             shadow_opacity: 0.5,
             shadow_offset_y: 8,
+            corner_radius: 16,
         }
     }
 
@@ -3344,6 +3368,7 @@ mod lesson_crop_tests {
         let saved = upsert_lesson_crop_conn(&conn, "l1", &input()).unwrap();
         assert!(saved.enabled && saved.shadow_enabled);
         assert_eq!((saved.x_percent, saved.w_percent, saved.shadow_blur), (10.0, 40.0, 24));
+        assert_eq!(saved.corner_radius, 16);
         let updated =
             upsert_lesson_crop_conn(&conn, "l1", &CropInput { enabled: false, bg_color: "#ffffff".into(), ..input() })
                 .unwrap();
@@ -3366,6 +3391,8 @@ mod lesson_crop_tests {
             CropInput { shadow_blur: -1, ..input() },
             CropInput { shadow_opacity: 1.5, ..input() },
             CropInput { shadow_offset_y: 500, ..input() },
+            CropInput { corner_radius: -1, ..input() },
+            CropInput { corner_radius: 501, ..input() },
         ];
         for crop in bad {
             assert!(upsert_lesson_crop_conn(&conn, "l1", &crop).is_err(), "{crop:?}");

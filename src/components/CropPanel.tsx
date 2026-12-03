@@ -24,8 +24,12 @@ const DEFAULT_CROP: CropInput = {
   h_percent: 80,
   bg_color: "#0B1F3A",
   padding_percent: 6,
+  corner_radius: 0,
   ...SHADOW_DEFAULTS,
 };
+
+/** Radius "Round edges" switches on with, in source pixels. */
+const DEFAULT_CORNER_RADIUS = 24;
 
 const SAVE_DELAY_MS = 400;
 
@@ -89,6 +93,7 @@ export function useCropEditor(lessonId: string, onUndoable?: (step: CropUndoStep
               shadow_blur: row.shadow_blur,
               shadow_opacity: row.shadow_opacity,
               shadow_offset_y: row.shadow_offset_y,
+              corner_radius: row.corner_radius,
             }
           : DEFAULT_CROP;
         savedRef.current = value;
@@ -331,6 +336,31 @@ export default function CropPanel({ editor }: { editor: CropEditor }) {
             disabled={off}
             onCommit={(value) => editor.update({ padding_percent: value })}
           />
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={crop.corner_radius > 0}
+              disabled={off}
+              onCheckedChange={(checked) =>
+                editor.update({ corner_radius: checked === true ? DEFAULT_CORNER_RADIUS : 0 })
+              }
+            />
+            Round edges
+          </label>
+          {crop.corner_radius > 0 && (
+            <NumberField
+              label="Corner radius (px)"
+              value={crop.corner_radius}
+              min={1}
+              max={500}
+              step={1}
+              integer
+              disabled={off}
+              onCommit={(value) => editor.update({ corner_radius: value })}
+            />
+          )}
         </div>
         {!bgValid && !off && <p className="text-xs text-destructive">Use a colour like #0B1F3A.</p>}
 
