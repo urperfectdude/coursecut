@@ -73,11 +73,20 @@ case "$TARGET" in
     ;;
   x86_64-pc-windows-msvc)
     curl -sL -o "$TMP/win.zip" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
-    LISTING="$(unzip -Z1 "$TMP/win.zip")"
-    ROOT="$(echo "$LISTING" | head -1 | cut -d/ -f1)"
-    unzip -o -q "$TMP/win.zip" "$ROOT/bin/ffmpeg.exe" "$ROOT/bin/ffprobe.exe" -d "$TMP"
-    cp "$TMP/$ROOT/bin/ffmpeg.exe" "$OUT/ffmpeg-$TARGET.exe"
-    cp "$TMP/$ROOT/bin/ffprobe.exe" "$OUT/ffprobe-$TARGET.exe"
+    # GitHub's Windows runners no longer ship `unzip` in Git Bash, but
+    # they do have 7-Zip; use whichever is there.
+    mkdir -p "$TMP/win"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -o -q "$TMP/win.zip" -d "$TMP/win"
+    elif command -v 7z >/dev/null 2>&1; then
+      7z x -y -bd -o"$TMP/win" "$TMP/win.zip" >/dev/null
+    else
+      echo "Need unzip or 7z to extract the Windows ffmpeg build" >&2
+      exit 1
+    fi
+    BIN="$(dirname "$(find "$TMP/win" -type f -path '*/bin/ffmpeg.exe' | head -1)")"
+    cp "$BIN/ffmpeg.exe" "$OUT/ffmpeg-$TARGET.exe"
+    cp "$BIN/ffprobe.exe" "$OUT/ffprobe-$TARGET.exe"
     ;;
   *)
     echo "Unknown target triple: $TARGET" >&2
