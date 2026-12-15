@@ -631,7 +631,17 @@ export async function deleteLessonRegion(id: string): Promise<void> {
   await invoke("delete_lesson_region", { id });
 }
 
-// A lesson's crop (`0017_lesson_crop.sql`), one per lesson, whole export.
+// When a crop applies (`0019_lesson_crop_ranges.sql`): a half-open
+// `[start, end)` window in seconds on the lesson's virtual timeline (0 = the
+// start of the lesson's output), like shape layers.
+export interface CropRange {
+  start: number;
+  end: number;
+}
+
+// A lesson's crop (`0017_lesson_crop.sql`), one per lesson. It applies
+// inside `ranges` (sorted, non-overlapping) and shows the full frame
+// elsewhere; no ranges = the whole lesson.
 // The rect is top-left + size, 0-100 percent of the SOURCE frame. The
 // cropped picture is scaled to fit inside the frame minus `padding_percent`
 // (of the shorter side, every edge), centred on `bg_color`, with an
@@ -657,6 +667,8 @@ export interface LessonCrop {
    * pixels (0-500, 0 = square); capped at half the fitted picture's
    * shorter side. */
   corner_radius: number;
+  /** When the crop applies; empty = the whole lesson. */
+  ranges: CropRange[];
   updated_at: string;
 }
 

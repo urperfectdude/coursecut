@@ -1043,6 +1043,10 @@ pub struct SegmentCrop {
     /// Rounded-corner radius of the fitted picture (and its shadow), in
     /// output pixels; 0 = square.
     pub corner_radius: i64,
+    /// Cut-relative `[start, end)` windows to show the crop in; the full,
+    /// uncropped frame shows outside them. Empty = the whole cut (see
+    /// `export.rs::crop_for_segment`).
+    pub windows: Vec<(f64, f64)>,
     /// The source's sample aspect ratio (`StreamParams::sar`), filled in by
     /// `export_lesson`. The fitted picture is tagged with it (`0` when
     /// unset), like inserted slide pieces, so the export's SAR is the
@@ -1082,6 +1086,8 @@ struct ResolvedCrop {
     radius: i64,
     /// `setsar` value: the source's `num/den`, or `0` when unset.
     sar: String,
+    /// `SegmentCrop::windows`.
+    windows: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1155,6 +1161,7 @@ fn resolve_crop(crop: &SegmentCrop, main_w: u32, main_h: u32) -> ResolvedCrop {
         shadow,
         radius: crop.corner_radius.clamp(0, fit_w.min(fit_h) / 2),
         sar: crop.sar.clone().unwrap_or_else(|| "0".to_string()),
+        windows: crop.windows.clone(),
     }
 }
 
@@ -1193,8 +1200,12 @@ fn resolve_crop(crop: &SegmentCrop, main_w: u32, main_h: u32) -> ResolvedCrop {
 /// split: the background copy has the fitted area filled with the background
 /// colour (`drawbox`), the shadow rect takes the rounded mask as its alpha,
 /// and the top copy is `alphamerge`d with the same mask (a single looped
-/// `geq` frame, like the shapes) before the overlay. With no crop the string
-/// is unchanged.
+/// `geq` frame, like the shapes) before the overlay. With time `windows`,
+/// the shaped frame is split first: one copy is cropped and composed as
+/// above, then overlaid full-frame on the other, uncropped copy only inside
+/// the windows (`enable='gte(t,S)*lt(t,E)+...'`, half-open like the shapes).
+/// With no windows (the whole cut) there is no split, as before. With no
+/// crop the string is unchanged.
 ///
 /// Image overlays: once every overlay's size/position has
 /// already been resolved to literal pixels (see `ResolvedOverlay`). Each overlay image is its own extra
@@ -1315,7 +1326,13 @@ fn build_filter_complex(
     // 2. Crop, on the shaped frame: everything after this sits on the
     // composed full-size frame.
     if let Some(crop) = crop {
-        let out = next_label("cp", 0);
+        let final_out = next_label("cp", 0);
+        let timed = !crop.windows.is_empty();
+        if timed {
+            parts.push(format!("[{current}]split[cpin][cpraw]"));
+            current = "cpin".to_string();
+        }
+        let out = if timed { "cpc".to_string() } else { final_out.clone() };
         let fitted = format!(
             "crop={}:{}:{}:{},scale={}:{},setsar={}",
             crop.crop_w, crop.crop_h, crop.crop_x, crop.crop_y, crop.fit_w, crop.fit_h, crop.sar
@@ -1372,7 +1389,16 @@ fn build_filter_complex(
             };
             parts.push(format!("[{base}][{top}]overlay={}:{}[{out}]", crop.x, crop.y));
         }
-        current = out;
+        if timed {
+            let enable = crop
+                .windows
+                .iter()
+                .map(|(start, end)| format!("gte(t,{start})*lt(t,{end})"))
+                .collect::<Vec<_>>()
+                .join("+");
+            parts.push(format!("[cpraw][{out}]overlay=0:0:enable='{enable}'[{final_out}]"));
+        }
+        current = final_out;
     }
 
     // 3. The existing image overlays, on top of every shape and the crop.
@@ -2444,6 +2470,7 @@ mod crop_filter_tests {
             padding_percent: 6.0,
             shadow,
             corner_radius: 0,
+            windows: Vec::new(),
             sar: None,
         }
     }
@@ -2596,6 +2623,21 @@ mod crop_filter_tests {
     fn crop_is_tagged_with_the_source_sar() {
         let resolved = resolve_crop(&SegmentCrop { sar: Some("4/3".into()), ..crop(10.0, 20.0, 40.0, 50.0, None) }, 1280, 720);
         assert!(build_filter_complex(&[], Some(&resolved), &[], &[]).contains(",scale=902:634,setsar=4/3,pad="));
+    }
+
+    #[test]
+    fn timed_crop_overlays_the_composed_frame_only_inside_its_windows() {
+        let resolved = resolve_crop(
+            &SegmentCrop { windows: vec![(1.0, 2.5), (4.0, 6.0)], ..crop(10.0, 20.0, 40.0, 50.0, None) },
+            1280,
+            720,
+        );
+        assert_eq!(
+            build_filter_complex(&[], Some(&resolved), &[], &[]),
+            "[0:v]split[cpin][cpraw];\
+             [cpin]crop=512:360:128:144,scale=902:634,setsar=0,pad=1280:720:188:42:color=0x0B1F3A[cpc];\
+             [cpraw][cpc]overlay=0:0:enable='gte(t,1)*lt(t,2.5)+gte(t,4)*lt(t,6)'[outv]"
+        );
     }
 
     #[test]

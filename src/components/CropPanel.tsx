@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getLessonCrop, upsertLessonCrop, type CropInput } from "../db";
+import { Trash2 } from "lucide-react";
+import { getLessonCrop, upsertLessonCrop, type CropInput, type CropRange } from "../db";
+import { formatTimestampMs, parseTimestampMs } from "../lib/timestamp";
 import { normalizeCropRect } from "./CropLayers";
 import type { PercentRect } from "./RegionLayers";
 import { Button } from "@/components/ui/button";
@@ -25,8 +27,12 @@ const DEFAULT_CROP: CropInput = {
   bg_color: "#0B1F3A",
   padding_percent: 6,
   corner_radius: 0,
+  ranges: [],
   ...SHADOW_DEFAULTS,
 };
+
+/** Length of a new time range, in seconds, when there's room for it. */
+const NEW_RANGE_SECONDS = 10;
 
 /** Radius "Round edges" switches on with, in source pixels. */
 const DEFAULT_CORNER_RADIUS = 24;
@@ -36,7 +42,9 @@ const SAVE_DELAY_MS = 400;
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
 function sameCrop(a: CropInput, b: CropInput): boolean {
-  return (Object.keys(a) as (keyof CropInput)[]).every((key) => a[key] === b[key]);
+  return (Object.keys(a) as (keyof CropInput)[]).every((key) =>
+    key === "ranges" ? JSON.stringify(a.ranges) === JSON.stringify(b.ranges) : a[key] === b[key],
+  );
 }
 
 /** One undo/redo step, the shape of the lesson page's own stack. */
@@ -94,6 +102,7 @@ export function useCropEditor(lessonId: string, onUndoable?: (step: CropUndoStep
               shadow_opacity: row.shadow_opacity,
               shadow_offset_y: row.shadow_offset_y,
               corner_radius: row.corner_radius,
+              ranges: row.ranges ?? [],
             }
           : DEFAULT_CROP;
         savedRef.current = value;
@@ -248,10 +257,131 @@ function NumberField({
   );
 }
 
-/** The Crop tab: one crop for the whole lesson, edited here and as a box on
- * the Final video. */
-export default function CropPanel({ editor }: { editor: CropEditor }) {
+/** `ranges` with the one at `index` replaced by `next` (or removed when
+ * `next` is null), sorted; or an error when the result would overlap or
+ * run past the lesson's end. */
+function withRange(
+  ranges: CropRange[],
+  index: number | null,
+  next: CropRange | null,
+  lessonLength: number,
+): CropRange[] | string {
+  const others = ranges.filter((_, i) => i !== index);
+  if (!next) return others;
+  if (!(next.end > next.start)) return "The end must be after the start.";
+  if (next.start < 0) return "The start can't be before 0.";
+  if (lessonLength > 0 && next.start >= lessonLength) return "The start is past the end of the lesson.";
+  const sorted = [...others, next].sort((a, b) => a.start - b.start);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].start < sorted[i - 1].end - 1e-6) return "Time ranges can't overlap.";
+  }
+  return sorted;
+}
+
+/** One crop time range: editable hh:mm:ss:fff start and end, each with a
+ * button to take the playhead, and a delete button. */
+function RangeRow({
+  range,
+  playhead,
+  disabled,
+  onChange,
+  onDelete,
+}: {
+  range: CropRange;
+  playhead: number;
+  disabled: boolean;
+  /** Returns an error to show, or null when applied. */
+  onChange: (next: CropRange) => string | null;
+  onDelete: () => void;
+}) {
+  const [startDraft, setStartDraft] = useState<string | null>(null);
+  const [endDraft, setEndDraft] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  const apply = (next: CropRange) => {
+    const problem = onChange(next);
+    setRowError(problem);
+    if (!problem) {
+      setStartDraft(null);
+      setEndDraft(null);
+    }
+  };
+  const commit = (which: "start" | "end", text: string | null) => {
+    if (text === null) return;
+    const value = parseTimestampMs(text);
+    if (value === null) {
+      setRowError("Use hh:mm:ss:fff, e.g. 00:01:30:000.");
+      return;
+    }
+    apply({ ...range, [which]: value });
+  };
+  const field = (which: "start" | "end", label: string, draft: string | null, setDraft: (text: string) => void) => (
+    <label className="flex flex-col gap-0.5 text-xs">
+      {label}
+      <div className="flex items-center gap-1">
+        <Input
+          type="text"
+          disabled={disabled}
+          value={draft ?? formatTimestampMs(range[which])}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => commit(which, draft)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") commit(which, draft);
+          }}
+          aria-label={`Crop ${label.toLowerCase()} time`}
+          className="h-7 w-28 font-mono text-xs"
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled}
+          title={`Set ${label.toLowerCase()} to the playhead`}
+          onClick={() => apply({ ...range, [which]: playhead })}
+        >
+          Playhead
+        </Button>
+      </div>
+    </label>
+  );
+
+  return (
+    <li className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-end gap-3">
+        {field("start", "Start", startDraft, setStartDraft)}
+        {field("end", "End", endDraft, setEndDraft)}
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={disabled}
+          aria-label="Delete time range"
+          title="Delete time range"
+          onClick={onDelete}
+        >
+          <Trash2 className="size-4" />
+        </Button>
+      </div>
+      {rowError && <p className="text-xs text-destructive">{rowError}</p>}
+    </li>
+  );
+}
+
+/** The Crop tab: one crop box for the lesson, edited here and as a box on
+ * the Final video, shown for the whole lesson or only inside its time
+ * ranges. `playhead` is the Final video's virtual time and `lessonLength`
+ * the lesson's output length, both in seconds. */
+export default function CropPanel({
+  editor,
+  playhead,
+  lessonLength,
+}: {
+  editor: CropEditor;
+  playhead: number;
+  lessonLength: number;
+}) {
   const { crop, rect, loaded, saving, error } = editor;
+  const [rangesError, setRangesError] = useState<string | null>(null);
   const [bgDraft, setBgDraft] = useState(crop.bg_color);
   // Follow the saved colour when it changes from elsewhere (swatch, undo).
   useEffect(() => {
@@ -260,6 +390,25 @@ export default function CropPanel({ editor }: { editor: CropEditor }) {
   const bgValid = HEX_COLOR.test(bgDraft);
   const off = !loaded || !crop.enabled;
   const round2 = (value: number) => Math.round(value * 100) / 100;
+
+  /** A new range from the playhead, up to `NEW_RANGE_SECONDS` long, stopping
+   * at the next range or the lesson's end. */
+  const addRange = () => {
+    const start = Math.max(0, playhead);
+    const nextStart = crop.ranges.find((range) => range.start > start)?.start ?? Infinity;
+    const end = Math.min(start + NEW_RANGE_SECONDS, nextStart, lessonLength > 0 ? lessonLength : Infinity);
+    const result = withRange(crop.ranges, null, { start, end }, lessonLength);
+    if (typeof result === "string") {
+      setRangesError(
+        end <= start
+          ? "No room after the playhead: move it to where the crop should start."
+          : "The playhead is inside a time range: move it to where a new range should start.",
+      );
+      return;
+    }
+    setRangesError(null);
+    editor.update({ ranges: result });
+  };
   const rectField = (key: keyof PercentRect, label: string, min: number) => (
     <NumberField
       label={label}
@@ -289,6 +438,64 @@ export default function CropPanel({ editor }: { editor: CropEditor }) {
           ? "On the Final video, drag the box to move it, its handles to resize it, or outside it to draw a new one. The cropped picture is centred on the background, at the video's own size."
           : "Off: the lesson exports with the full frame."}
       </p>
+
+      <div className="mt-3 flex flex-col gap-2">
+        <p className="text-xs font-medium">When</p>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={crop.ranges.length === 0 ? "default" : "outline"}
+            disabled={off}
+            onClick={() => {
+              setRangesError(null);
+              editor.update({ ranges: [] });
+            }}
+          >
+            Whole lesson
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={crop.ranges.length > 0 ? "default" : "outline"}
+            disabled={off}
+            onClick={addRange}
+          >
+            {crop.ranges.length === 0 ? "Only at certain times" : "Add time range"}
+          </Button>
+        </div>
+        {crop.ranges.length === 0 ? (
+          <p className="text-xs text-muted-foreground">The crop covers the whole lesson.</p>
+        ) : (
+          <>
+            <p className="text-xs text-muted-foreground">
+              Cropped inside these ranges, full screen everywhere else. Times are on the Final video.
+            </p>
+            <ul className="flex flex-col gap-2">
+              {crop.ranges.map((range, index) => (
+                <RangeRow
+                  key={`${index}:${range.start}:${range.end}`}
+                  range={range}
+                  playhead={playhead}
+                  disabled={off}
+                  onChange={(next) => {
+                    const result = withRange(crop.ranges, index, next, lessonLength);
+                    if (typeof result === "string") return result;
+                    setRangesError(null);
+                    editor.update({ ranges: result });
+                    return null;
+                  }}
+                  onDelete={() => {
+                    setRangesError(null);
+                    editor.update({ ranges: crop.ranges.filter((_, i) => i !== index) });
+                  }}
+                />
+              ))}
+            </ul>
+          </>
+        )}
+        {rangesError && <p className="text-xs text-destructive">{rangesError}</p>}
+      </div>
 
       <div className="mt-3 flex flex-col gap-3">
         <div className="flex flex-wrap items-end gap-3">
