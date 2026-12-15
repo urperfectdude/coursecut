@@ -2369,7 +2369,7 @@ export default function LessonSegmentsView({
               </div>
 
               <div role="tabpanel" hidden={tab !== "crop"} className="pt-2">
-                <CropPanel editor={cropEditor} />
+                <CropPanel editor={cropEditor} playhead={finalVirtualTime} lessonLength={lessonLengthAfter} />
               </div>
 
               <div role="tabpanel" hidden={tab !== "introOutro"} className="pt-2">

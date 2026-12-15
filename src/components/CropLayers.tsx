@@ -25,6 +25,14 @@ export interface CropLayout {
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
+/** Whether the crop shows at virtual time `t`: switched on, and `t` inside
+ * one of its half-open time ranges, or it has none (the whole lesson). Same
+ * rule as the export's `crop_for_segment`. */
+export function cropActiveAt(crop: Pick<CropInput, "enabled" | "ranges">, t: number): boolean {
+  if (!crop.enabled) return false;
+  return crop.ranges.length === 0 || crop.ranges.some((range) => t >= range.start && t < range.end);
+}
+
 /** Keeps a crop rect inside the frame and at least `MIN_CROP_PERCENT` a side. */
 export function normalizeCropRect(rect: PercentRect): PercentRect {
   const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));

@@ -761,15 +761,48 @@ fn regions_for_segment(
     Ok(regions)
 }
 
-/// The lesson's crop for `CutExtras::crop`: `None` without a row or while
-/// it's switched off, so such an export is exactly what it was before crop
-/// existed. The same crop applies to every segment of the lesson.
-fn crop_for_lesson(conn: &Connection, lesson_id: &str) -> Result<Option<crate::ffmpeg::SegmentCrop>, String> {
+/// The lesson's crop for `CutExtras::crop` on one segment's slice of the
+/// virtual timeline (same `segment_offset`/`segment_length` meaning as
+/// `regions_for_segment`). `None` without a row, while it's switched off, or
+/// when none of its time ranges touch this segment, so such a cut is exactly
+/// what it was before crop existed. With no ranges (the whole lesson) or a
+/// range covering the whole segment, `windows` is empty: crop the whole cut.
+/// Otherwise `windows` holds the cut-relative `[start, end)` pieces to crop.
+fn crop_for_segment(
+    conn: &Connection,
+    lesson_id: &str,
+    segment_offset: f64,
+    segment_length: f64,
+) -> Result<Option<crate::ffmpeg::SegmentCrop>, String> {
     let Some(row) = crate::db::query_lesson_crop(conn, lesson_id)? else {
         return Ok(None);
     };
     if !row.enabled {
         return Ok(None);
+    }
+    let mut windows = Vec::new();
+    if !row.ranges.is_empty() {
+        for range in &row.ranges {
+            let local_start = (range.start - segment_offset).max(0.0);
+            let local_end = (range.end - segment_offset).min(segment_length);
+            if local_end > local_start {
+                windows.push((local_start, local_end));
+            }
+        }
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        // Touching windows (one ends where the next starts) are one window.
+        windows = windows.into_iter().fold(Vec::new(), |mut merged: Vec<(f64, f64)>, (start, end)| {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 + 1e-9 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+            merged
+        });
+        if windows.len() == 1 && windows[0].0 <= 1e-9 && windows[0].1 >= segment_length - 1e-9 {
+            windows.clear();
+        }
     }
     Ok(Some(crate::ffmpeg::SegmentCrop {
         x_percent: row.x_percent,
@@ -784,6 +817,7 @@ fn crop_for_lesson(conn: &Connection, lesson_id: &str) -> Result<Option<crate::f
             offset_y: row.shadow_offset_y,
         }),
         corner_radius: row.corner_radius,
+        windows,
         sar: None,
     }))
 }
@@ -1238,7 +1272,7 @@ async fn export_video(app: &AppHandle, job: &PendingExport, output_path: &str) -
             (
                 overlays_for_segment(&guard, &job.lesson_id, 0.0, length)?,
                 regions_for_segment(&guard, &job.lesson_id, 0.0, length)?,
-                crop_for_lesson(&guard, &job.lesson_id)?,
+                crop_for_segment(&guard, &job.lesson_id, 0.0, length)?,
             )
         };
         let mut extras = slides_for_segment(&windows, 0.0, lesson_length, source_has_audio);
@@ -1337,7 +1371,7 @@ async fn export_video(app: &AppHandle, job: &PendingExport, output_path: &str) -
 }
 
 /// Encodes one `ExportPiece` of a concatenated export to `temp_path`. A
-/// segment piece gets the lesson's crop, and the overlays, shapes and
+/// segment piece gets the lesson's crop (on its own slice), and the overlays, shapes and
 /// overlay-mode slides of its own slice of the virtual timeline
 /// (`virtual_offset`, which doesn't count inserted slides), plus `insert_params`' stream params when the export has
 /// an inserted slide; `any_slides` maps only the first audio track (see
@@ -1370,7 +1404,7 @@ async fn encode_piece(
                 (
                     overlays_for_segment(&guard, &job.lesson_id, *virtual_offset, length)?,
                     regions_for_segment(&guard, &job.lesson_id, *virtual_offset, length)?,
-                    crop_for_lesson(&guard, &job.lesson_id)?,
+                    crop_for_segment(&guard, &job.lesson_id, *virtual_offset, length)?,
                 )
             };
             let mut extras = slides_for_segment(windows, *virtual_offset, length, source_has_audio);
@@ -1929,7 +1963,7 @@ mod regions_for_segment_tests {
     #[test]
     fn crop_is_loaded_only_while_enabled() {
         let conn = seeded_conn();
-        assert_eq!(crop_for_lesson(&conn, "l1").unwrap(), None);
+        assert_eq!(crop_for_segment(&conn, "l1", 0.0, 10.0).unwrap(), None);
         let mut input = crate::db::CropInput {
             enabled: false,
             x_percent: 10.0,
@@ -1943,20 +1977,59 @@ mod regions_for_segment_tests {
             shadow_opacity: 0.25,
             shadow_offset_y: -3,
             corner_radius: 20,
+            ranges: Vec::new(),
         };
         crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
-        assert_eq!(crop_for_lesson(&conn, "l1").unwrap(), None);
+        assert_eq!(crop_for_segment(&conn, "l1", 0.0, 10.0).unwrap(), None);
         input.enabled = true;
         crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
-        let crop = crop_for_lesson(&conn, "l1").unwrap().unwrap();
+        let crop = crop_for_segment(&conn, "l1", 0.0, 10.0).unwrap().unwrap();
         assert_eq!((crop.x_percent, crop.w_percent, crop.padding_percent), (10.0, 40.0, 4.0));
         assert_eq!(crop.bg_color, "#123456");
         assert_eq!(crop.corner_radius, 20);
         assert_eq!(crop.shadow, Some(crate::ffmpeg::CropShadow { blur: 12, opacity: 0.25, offset_y: -3 }));
         input.shadow_enabled = false;
         crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
-        assert_eq!(crop_for_lesson(&conn, "l1").unwrap().unwrap().shadow, None);
-        assert_eq!(crop_for_lesson(&conn, "l2").unwrap(), None);
+        assert_eq!(crop_for_segment(&conn, "l1", 0.0, 10.0).unwrap().unwrap().shadow, None);
+        assert_eq!(crop_for_segment(&conn, "l2", 0.0, 10.0).unwrap(), None);
+    }
+
+    /// Ranges are virtual-timeline seconds: each segment gets its own
+    /// cut-relative windows, none (no crop) when no range touches it, and
+    /// no windows (whole cut) when one range covers it.
+    #[test]
+    fn crop_ranges_map_onto_each_segment() {
+        use crate::db::CropRange;
+        let conn = seeded_conn();
+        let input = crate::db::CropInput {
+            enabled: true,
+            x_percent: 10.0,
+            y_percent: 20.0,
+            w_percent: 40.0,
+            h_percent: 50.0,
+            bg_color: "#123456".into(),
+            padding_percent: 4.0,
+            shadow_enabled: false,
+            shadow_blur: 0,
+            shadow_opacity: 0.0,
+            shadow_offset_y: 0,
+            corner_radius: 0,
+            ranges: vec![
+                CropRange { start: 2.0, end: 4.0 },
+                CropRange { start: 4.0, end: 6.0 },
+                CropRange { start: 12.0, end: 30.0 },
+            ],
+        };
+        crate::db::upsert_lesson_crop_for_test(&conn, "l1", &input).unwrap();
+        let windows = |offset, length| crop_for_segment(&conn, "l1", offset, length).unwrap().map(|crop| crop.windows);
+        // Segment 0-10: 2-4 and 4-6 merge into one window.
+        assert_eq!(windows(0.0, 10.0), Some(vec![(2.0, 6.0)]));
+        // Segment 10-20: 12-30 clipped to the cut, shifted.
+        assert_eq!(windows(10.0, 10.0), Some(vec![(2.0, 10.0)]));
+        // Segment 15-25 lies wholly inside 12-30: crop the whole cut.
+        assert_eq!(windows(15.0, 10.0), Some(vec![]));
+        // Segment 6-12 touches no range: no crop at all.
+        assert_eq!(windows(6.0, 6.0), None);
     }
 
     /// Not a real test: dumps the exact per-segment ffmpeg arg lists
@@ -2019,11 +2092,12 @@ mod regions_for_segment_tests {
                 shadow_opacity: 0.5,
                 shadow_offset_y: 8,
                 corner_radius: std::env::var("CC_CROP_RADIUS").map_or(0, |value| value.parse().unwrap()),
+                ranges: Vec::new(),
             };
             crate::db::upsert_lesson_crop_for_test(&conn, "l1", &crop).unwrap();
         }
         let extras = crate::ffmpeg::CutExtras {
-            crop: crop_for_lesson(&conn, "l1").unwrap(),
+            crop: crop_for_segment(&conn, "l1", 0.0, 10.0).unwrap(),
             ..crate::ffmpeg::CutExtras::default()
         };
 

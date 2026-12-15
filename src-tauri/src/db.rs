@@ -220,6 +220,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|err| format!("could not update schema version: {err}"))?;
     }
 
+    if version < 19 {
+        conn.execute_batch(include_str!("../migrations/0019_lesson_crop_ranges.sql"))
+            .map_err(|err| format!("migration 0019_lesson_crop_ranges failed: {err}"))?;
+        conn.pragma_update(None, "user_version", 19)
+            .map_err(|err| format!("could not update schema version: {err}"))?;
+    }
+
     Ok(())
 }
 
@@ -1682,9 +1689,19 @@ const MAX_CROP_SHADOW_PX: i64 = 200;
 /// Largest corner radius, in source pixels. The export also clamps it to
 /// half the fitted picture's shorter side.
 const MAX_CROP_CORNER_RADIUS_PX: i64 = 500;
+/// Most time ranges one crop may have.
+const MAX_CROP_RANGES: usize = 200;
+
+/// One `[start, end)` window, virtual-timeline seconds, when a crop applies
+/// (`0019_lesson_crop_ranges.sql`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropRange {
+    pub start: f64,
+    pub end: f64,
+}
 
 const CROP_COLUMNS: &str = "lesson_id, enabled, x_percent, y_percent, w_percent, h_percent, bg_color, \
-     padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y, corner_radius, updated_at";
+     padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y, corner_radius, ranges, updated_at";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LessonCropRow {
@@ -1703,6 +1720,8 @@ pub struct LessonCropRow {
     pub shadow_offset_y: i64,
     /// Rounded-corner radius of the cropped picture, source pixels; 0 = square.
     pub corner_radius: i64,
+    /// When the crop applies; empty = the whole lesson.
+    pub ranges: Vec<CropRange>,
     pub updated_at: String,
 }
 
@@ -1722,6 +1741,9 @@ pub struct CropInput {
     pub shadow_offset_y: i64,
     /// Rounded-corner radius of the cropped picture, source pixels; 0 = square.
     pub corner_radius: i64,
+    /// When the crop applies; empty = the whole lesson.
+    #[serde(default)]
+    pub ranges: Vec<CropRange>,
 }
 
 fn row_to_lesson_crop(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonCropRow> {
@@ -1739,6 +1761,12 @@ fn row_to_lesson_crop(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonCropRow
         shadow_opacity: row.get("shadow_opacity")?,
         shadow_offset_y: row.get("shadow_offset_y")?,
         corner_radius: row.get("corner_radius")?,
+        ranges: {
+            let json: String = row.get("ranges")?;
+            serde_json::from_str(&json).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+            })?
+        },
         updated_at: row.get("updated_at")?,
     })
 }
@@ -1785,6 +1813,22 @@ fn validate_crop(crop: &CropInput) -> Result<(), String> {
             crop.corner_radius
         ));
     }
+    if crop.ranges.len() > MAX_CROP_RANGES {
+        return Err(format!("too many crop time ranges: at most {MAX_CROP_RANGES}"));
+    }
+    let mut previous_end = 0.0;
+    for range in &crop.ranges {
+        if !range.start.is_finite() || !range.end.is_finite() || range.start < 0.0 || range.end <= range.start {
+            return Err(format!(
+                "invalid crop time range {}-{}: it must start at 0 or later and end after it starts",
+                range.start, range.end
+            ));
+        }
+        if range.start < previous_end {
+            return Err("crop time ranges must be in order and must not overlap".to_string());
+        }
+        previous_end = range.end;
+    }
     Ok(())
 }
 
@@ -1813,15 +1857,15 @@ fn upsert_lesson_crop_conn(conn: &Connection, lesson_id: &str, crop: &CropInput)
     conn.execute(
         "INSERT INTO lesson_crop (lesson_id, enabled, x_percent, y_percent, w_percent, h_percent, bg_color,
                                   padding_percent, shadow_enabled, shadow_blur, shadow_opacity, shadow_offset_y,
-                                  corner_radius, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                  corner_radius, ranges, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT (lesson_id) DO UPDATE SET
             enabled = excluded.enabled, x_percent = excluded.x_percent, y_percent = excluded.y_percent,
             w_percent = excluded.w_percent, h_percent = excluded.h_percent, bg_color = excluded.bg_color,
             padding_percent = excluded.padding_percent, shadow_enabled = excluded.shadow_enabled,
             shadow_blur = excluded.shadow_blur, shadow_opacity = excluded.shadow_opacity,
             shadow_offset_y = excluded.shadow_offset_y, corner_radius = excluded.corner_radius,
-            updated_at = excluded.updated_at",
+            ranges = excluded.ranges, updated_at = excluded.updated_at",
         params![
             lesson_id,
             crop.enabled,
@@ -1836,6 +1880,7 @@ fn upsert_lesson_crop_conn(conn: &Connection, lesson_id: &str, crop: &CropInput)
             crop.shadow_opacity,
             crop.shadow_offset_y,
             crop.corner_radius,
+            serde_json::to_string(&crop.ranges).map_err(|err| err.to_string())?,
             now
         ],
     )
@@ -3358,6 +3403,36 @@ mod lesson_crop_tests {
             shadow_opacity: 0.5,
             shadow_offset_y: 8,
             corner_radius: 16,
+            ranges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ranges_round_trip_and_default_to_whole_lesson() {
+        let conn = seeded_conn();
+        let saved = upsert_lesson_crop_conn(&conn, "l1", &input()).unwrap();
+        assert!(saved.ranges.is_empty());
+        let ranges = vec![CropRange { start: 1.5, end: 4.0 }, CropRange { start: 4.0, end: 9.25 }];
+        let saved = upsert_lesson_crop_conn(&conn, "l1", &CropInput { ranges: ranges.clone(), ..input() }).unwrap();
+        assert_eq!(saved.ranges, ranges);
+        assert_eq!(query_lesson_crop(&conn, "l1").unwrap().unwrap().ranges, ranges);
+    }
+
+    #[test]
+    fn invalid_ranges_are_rejected() {
+        let conn = seeded_conn();
+        let range = |start, end| CropRange { start, end };
+        for ranges in [
+            vec![range(2.0, 2.0)],
+            vec![range(-1.0, 2.0)],
+            vec![range(0.0, f64::NAN)],
+            vec![range(5.0, 8.0), range(1.0, 2.0)],
+            vec![range(1.0, 5.0), range(4.0, 6.0)],
+        ] {
+            assert!(
+                upsert_lesson_crop_conn(&conn, "l1", &CropInput { ranges: ranges.clone(), ..input() }).is_err(),
+                "expected rejection for {ranges:?}"
+            );
         }
     }
 

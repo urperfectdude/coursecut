@@ -6,7 +6,7 @@ import { formatTimestamp } from "../lib/timestamp";
 import { useContainedVideoRect } from "../lib/useContainedVideoRect";
 import SegmentedScrubber from "./SegmentedScrubber";
 import { activeRegions, RectOutline, ShapeLayers, type PercentRect, type PreviewRegion } from "./RegionLayers";
-import { CropBoxEditor, cropScreenGeometry, resolveCropLayout } from "./CropLayers";
+import { CropBoxEditor, cropActiveAt, cropScreenGeometry, resolveCropLayout } from "./CropLayers";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -105,8 +105,8 @@ interface LessonPreviewPlayerProps {
   drawRect?: { onDraw: (rect: PercentRect) => void };
   /** A dashed outline over the frame, e.g. the region being edited. */
   outlineRect?: PercentRect | null;
-  /** The lesson's crop. When enabled, the frame is shown composed like the
-   * export (cropped picture centred on the background, with its shadow),
+  /** The lesson's crop. When enabled (and inside one of its time ranges,
+   * if it has any), the frame is shown composed like the export (cropped picture centred on the background, with its shadow),
    * except while `cropEdit` or `drawRect` is set: those work on the
    * uncropped source frame. */
   crop?: CropInput | null;
@@ -311,9 +311,10 @@ const LessonPreviewPlayer = forwardRef<LessonPreviewPlayerHandle, LessonPreviewP
 
   const currentRegions = activeRegions(regions, virtualCurrentTime);
 
-  // The composed crop's on-screen geometry, while it applies (see `crop`).
+  // The composed crop's on-screen geometry, while it applies (see `crop`):
+  // switched on, and the playhead inside one of its time ranges (if any).
   const cropView =
-    crop?.enabled && !cropEdit && !drawRect && contentRect && videoWidth > 0 && videoHeight > 0
+    crop && cropActiveAt(crop, virtualCurrentTime) && !cropEdit && !drawRect && contentRect && videoWidth > 0 && videoHeight > 0
       ? cropScreenGeometry(
           contentRect,
           resolveCropLayout(crop, videoWidth, videoHeight),
